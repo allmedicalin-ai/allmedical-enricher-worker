@@ -1,0 +1,12 @@
+﻿{
+  "name": "allmedical-enricher-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "enrich": "node scripts/cloud-enrich-real-photos.mjs"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
+    "sharp": "^0.33.5"
+  }
+}

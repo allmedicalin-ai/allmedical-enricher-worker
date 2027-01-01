@@ -1,0 +1,104 @@
+﻿name: Cloud Real-Photo Enricher (Phase 2)
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Max EDGE_STUDIO items to check in this run"
+        required: true
+        default: "20"
+        type: string
+      shard:
+        description: "Cloudflare Pages shard name"
+        required: true
+        default: "allmedical-cdn3"
+        type: string
+      concurrency:
+        description: "Parallel HTTP workers (1-8)"
+        required: true
+        default: "4"
+        type: string
+  # Uncomment after the 20-item cloud IP smoke test passes:
+  # schedule:
+  #   - cron: "0 */6 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cloud-enrich-cdn3
+  cancel-in-progress: false
+
+jobs:
+  enrich:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - name: Checkout worker repo
+        uses: actions/checkout@v4
+        with:
+          path: app
+          fetch-depth: 1
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install runtime deps
+        working-directory: app
+        run: npm install --no-audit --no-fund
+
+      - name: Checkout persistent CDN shard branch (zero-overwrite)
+        env:
+          SHARD_BRANCH: ${{ github.event.inputs.shard || 'allmedical-cdn3' }}-assets
+        run: |
+          mkdir -p cdn-work
+          cd cdn-work
+          git init
+          git config user.name "allmedical-bot"
+          git config user.email "allmedical.in@gmail.com"
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          if git ls-remote --exit-code --heads origin "$SHARD_BRANCH" >/dev/null 2>&1; then
+            git fetch --depth=1 origin "$SHARD_BRANCH"
+            git checkout -B "$SHARD_BRANCH" FETCH_HEAD
+          else
+            git checkout --orphan "$SHARD_BRANCH"
+            mkdir -p meds
+            printf "/meds/*\n  Access-Control-Allow-Origin: *\n  Cache-Control: public, max-age=31536000, immutable\n" > _headers
+          fi
+
+      - name: Run parallel real-photo enricher
+        working-directory: app
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          SHARD="${{ github.event.inputs.shard || 'allmedical-cdn3' }}"
+          LIMIT="${{ github.event.inputs.limit || '20' }}"
+          CONC="${{ github.event.inputs.concurrency || '4' }}"
+          node scripts/cloud-enrich-real-photos.mjs \
+            --shard-name "$SHARD" \
+            --shard-url "https://${SHARD}.pages.dev" \
+            --shard-dir "$GITHUB_WORKSPACE/cdn-work" \
+            --limit "$LIMIT" \
+            --concurrency "$CONC" \
+            --max-minutes 300 \
+            --max-shard-files 18500 | tee enrich-run.log
+
+      - name: Deploy shard to Cloudflare Pages & persist new WebPs
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SHARD: ${{ github.event.inputs.shard || 'allmedical-cdn3' }}
+        run: |
+          cd cdn-work
+          SHARD_BRANCH="${SHARD}-assets"
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Deploying updated $SHARD shard to Cloudflare Pages..."
+            npx --yes wrangler@3 pages deploy . --project-name="$SHARD" --branch=main
+            git add -A
+            git commit -m "chore(cdn): add real photos to $SHARD"
+            git push origin "$SHARD_BRANCH"
+          else
+            echo "No new real photos added — skipping Pages deploy."
+          fi
