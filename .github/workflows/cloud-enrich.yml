@@ -9,9 +9,9 @@ on:
         default: "10000"
         type: string
       shard:
-        description: "Cloudflare Pages shard name"
+        description: "Target shard name or 'auto' for automatic rotation (cdn3->cdn4->cdn5->cdn6)"
         required: true
-        default: "allmedical-cdn3"
+        default: "auto"
         type: string
       concurrency:
         description: "Parallel HTTP workers (1-8)"
@@ -25,7 +25,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: cloud-enrich-cdn3
+  group: cloud-enrich-global
   cancel-in-progress: false
 
 jobs:
@@ -48,56 +48,116 @@ jobs:
         working-directory: app
         run: npm install --no-audit --no-fund
 
-      - name: Checkout persistent CDN shard branch (zero-overwrite)
-        env:
-          SHARD_BRANCH: ${{ github.event.inputs.shard || 'allmedical-cdn3' }}-assets
-        run: |
-          mkdir -p cdn-work
-          cd cdn-work
-          git init
-          git config user.name "allmedical-bot"
-          git config user.email "allmedical.in@gmail.com"
-          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
-          if git ls-remote --exit-code --heads origin "$SHARD_BRANCH" >/dev/null 2>&1; then
-            git fetch --depth=1 origin "$SHARD_BRANCH"
-            git checkout -B "$SHARD_BRANCH" FETCH_HEAD
-          else
-            git checkout --orphan "$SHARD_BRANCH"
-            mkdir -p meds
-            printf "/meds/*\n  Access-Control-Allow-Origin: *\n  Cache-Control: public, max-age=31536000, immutable\n" > _headers
-          fi
-
-      - name: Run parallel real-photo enricher
-        working-directory: app
+      - name: Run auto-rotating parallel enricher & deploy shards
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-        run: |
-          SHARD="${{ github.event.inputs.shard || 'allmedical-cdn3' }}"
-          LIMIT="${{ github.event.inputs.limit || '10000' }}"
-          CONC="${{ github.event.inputs.concurrency || '4' }}"
-          node scripts/cloud-enrich-real-photos.mjs \
-            --shard-name "$SHARD" \
-            --shard-url "https://${SHARD}.pages.dev" \
-            --shard-dir "$GITHUB_WORKSPACE/cdn-work" \
-            --limit "$LIMIT" \
-            --concurrency "$CONC" \
-            --max-minutes 300 \
-            --max-shard-files 18500 | tee enrich-run.log
-
-      - name: Deploy shard to Cloudflare Pages & persist new WebPs
-        env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          SHARD: ${{ github.event.inputs.shard || 'allmedical-cdn3' }}
+          SHARDS_LIST: "allmedical-cdn3,allmedical-cdn4,allmedical-cdn5,allmedical-cdn6"
+          MAX_SHARD_FILES: "18500"
+          TOTAL_LIMIT: ${{ github.event.inputs.limit || '10000' }}
+          REQUESTED_SHARD: ${{ github.event.inputs.shard || 'auto' }}
+          CONC: ${{ github.event.inputs.concurrency || '4' }}
+          MAX_TOTAL_MINUTES: "300"
         run: |
-          cd cdn-work
-          SHARD_BRANCH="${SHARD}-assets"
-          if [ -n "$(git status --porcelain)" ]; then
-            echo "Deploying updated $SHARD shard to Cloudflare Pages..."
-            npx --yes wrangler@3 pages deploy . --project-name="$SHARD" --branch=main
-            git add -A
-            git commit -m "chore(cdn): add real photos to $SHARD"
-            git push origin "$SHARD_BRANCH"
-          else
-            echo "No new real photos added — skipping Pages deploy."
-          fi
+          set -euo pipefail
+          START_TS=$(date +%s)
+          REMAINING_ITEMS=$TOTAL_LIMIT
+          REPO_URL="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+
+          select_shard() {
+            local req="$1"
+            if [ "$req" != "auto" ] && [ -n "$req" ]; then
+              echo "$req"
+              return 0
+            fi
+            IFS=',' read -ra SHARDS <<< "$SHARDS_LIST"
+            for s in "${SHARDS[@]}"; do
+              local br="${s}-assets"
+              local count=0
+              if git ls-remote --exit-code --heads "$REPO_URL" "$br" >/dev/null 2>&1; then
+                git -C app fetch --depth=1 "$REPO_URL" "$br:refs/remotes/origin/$br" >/dev/null 2>&1 || true
+                count=$(git -C app ls-tree -r --name-only "refs/remotes/origin/$br" 2>/dev/null | wc -l | tr -d ' ')
+              fi
+              echo "SHARD_COUNT $s ($br): $count / $MAX_SHARD_FILES" >&2
+              if [ "$count" -lt "$MAX_SHARD_FILES" ]; then
+                echo "$s"
+                return 0
+              fi
+            done
+            echo "ALL_FULL"
+            return 0
+          }
+
+          for ITER in 1 2; do
+            NOW_TS=$(date +%s)
+            ELAPSED_MIN=$(( (NOW_TS - START_TS) / 60 ))
+            MIN_LEFT=$(( MAX_TOTAL_MINUTES - ELAPSED_MIN ))
+            if [ "$MIN_LEFT" -lt 15 ] || [ "$REMAINING_ITEMS" -le 0 ]; then
+              echo "Stopping loop: MIN_LEFT=$MIN_LEFT, REMAINING_ITEMS=$REMAINING_ITEMS"
+              break
+            fi
+
+            SHARD=$(select_shard "$REQUESTED_SHARD")
+            if [ "$SHARD" = "ALL_FULL" ]; then
+              echo "ALL_CONFIGURED_SHARDS_FULL — create allmedical-cdn7 and append to SHARDS_LIST"
+              exit 0
+            fi
+            SHARD_BRANCH="${SHARD}-assets"
+            echo "=== Iteration $ITER: selected shard=$SHARD (branch=$SHARD_BRANCH, min_left=$MIN_LEFT, limit=$REMAINING_ITEMS) ==="
+
+            rm -rf "$GITHUB_WORKSPACE/cdn-work"
+            mkdir -p "$GITHUB_WORKSPACE/cdn-work"
+            cd "$GITHUB_WORKSPACE/cdn-work"
+            git init
+            git config user.name "AllMedical"
+            git config user.email "allmedical.in@gmail.com"
+            git remote add origin "$REPO_URL"
+            if git ls-remote --exit-code --heads origin "$SHARD_BRANCH" >/dev/null 2>&1; then
+              git fetch --depth=1 origin "$SHARD_BRANCH"
+              git checkout -B "$SHARD_BRANCH" FETCH_HEAD
+            else
+              git checkout --orphan "$SHARD_BRANCH"
+              mkdir -p meds
+              printf "/meds/*\n  Access-Control-Allow-Origin: *\n  Cache-Control: public, max-age=31536000, immutable\n" > _headers
+              : > meds/.gitkeep
+            fi
+
+            cd "$GITHUB_WORKSPACE/app"
+            LOG_FILE="$GITHUB_WORKSPACE/enrich-iter-${ITER}.log"
+            node scripts/cloud-enrich-real-photos.mjs \
+              --shard-name "$SHARD" \
+              --shard-url "https://${SHARD}.pages.dev" \
+              --shard-dir "$GITHUB_WORKSPACE/cdn-work" \
+              --limit "$REMAINING_ITEMS" \
+              --concurrency "$CONC" \
+              --max-minutes "$MIN_LEFT" \
+              --max-shard-files "$MAX_SHARD_FILES" | tee "$LOG_FILE"
+
+            cd "$GITHUB_WORKSPACE/cdn-work"
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "Deploying updated $SHARD shard to Cloudflare Pages..."
+              npx --yes wrangler@3 pages deploy . --project-name="$SHARD" --branch=main
+              git add -A
+              git commit -m "chore(cdn): add real photos to $SHARD"
+              git push origin "$SHARD_BRANCH" || (git pull --rebase origin "$SHARD_BRANCH" && git push origin "$SHARD_BRANCH")
+            else
+              echo "No new real photos added to $SHARD — skipping Pages deploy."
+            fi
+
+            SUMMARY_LINE=$(grep '^SUMMARY_JSON=' "$LOG_FILE" | tail -n 1 | sed 's/^SUMMARY_JSON=//' || true)
+            if [ -z "$SUMMARY_LINE" ]; then
+              echo "No SUMMARY_JSON found — ending run loop."
+              break
+            fi
+            CHECKED=$(node -e "const s=JSON.parse(process.argv[1]); console.log(s.checked||0);" "$SUMMARY_LINE")
+            SHARD_FULL=$(node -e "const s=JSON.parse(process.argv[1]); console.log(s.shard_full?'true':'false');" "$SUMMARY_LINE")
+            STOPPED=$(node -e "const s=JSON.parse(process.argv[1]); console.log(s.stopped_reason||'');" "$SUMMARY_LINE")
+            REMAINING_ITEMS=$(( REMAINING_ITEMS - CHECKED ))
+            echo "ITER_${ITER}_DONE: checked=$CHECKED shard_full=$SHARD_FULL stopped=$STOPPED remaining_items=$REMAINING_ITEMS"
+
+            if [ "$SHARD_FULL" != "true" ]; then
+              break
+            fi
+            REQUESTED_SHARD="auto"
+          done

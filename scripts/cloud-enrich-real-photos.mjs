@@ -234,12 +234,17 @@ async function downloadAndCompressWebp(srcUrl, outPath) {
   }
 }
 
-function countShardFiles() {
+function countShardFiles(dir = shardDir) {
+  let count = 0;
   try {
-    return fs.readdirSync(medsDir).filter((f) => f.endsWith('.webp')).length;
-  } catch {
-    return 0;
-  }
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === '.git') continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) count += countShardFiles(full);
+      else if (entry.isFile()) count++;
+    }
+  } catch {}
+  return count;
 }
 
 async function main() {
@@ -256,12 +261,14 @@ async function main() {
     deferred_blocked: 0,
     stopped_reason: 'completed',
     shard_total_files: shardFiles,
+    shard_full: shardFiles >= maxShardFiles,
     upgraded_samples: [],
   };
 
   if (shardFiles >= maxShardFiles) {
     summary.stopped_reason = `shard_cap_reached:${shardFiles}/${maxShardFiles}`;
-    console.log(JSON.stringify(summary, null, 2));
+    summary.shard_full = true;
+    console.log('SUMMARY_JSON=' + JSON.stringify(summary));
     return;
   }
 
@@ -358,8 +365,9 @@ async function main() {
   }
 
   summary.shard_total_files = countShardFiles();
+  summary.shard_full = summary.shard_total_files >= maxShardFiles;
   if (Date.now() >= deadline) summary.stopped_reason = 'max_minutes_reached';
-  if (shardFiles >= maxShardFiles) summary.stopped_reason = `shard_cap_reached:${shardFiles}/${maxShardFiles}`;
+  if (summary.shard_full) summary.stopped_reason = `shard_cap_reached:${summary.shard_total_files}/${maxShardFiles}`;
   console.log('SUMMARY_JSON=' + JSON.stringify(summary));
 }
 
