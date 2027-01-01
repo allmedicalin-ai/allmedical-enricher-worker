@@ -6,7 +6,7 @@ on:
       limit:
         description: "Max EDGE_STUDIO items to check in this run"
         required: true
-        default: "20"
+        default: "10000"
         type: string
       shard:
         description: "Cloudflare Pages shard name"
@@ -18,9 +18,8 @@ on:
         required: true
         default: "4"
         type: string
-  # Uncomment after the 20-item cloud IP smoke test passes:
-  # schedule:
-  #   - cron: "0 */6 * * *"
+  schedule:
+    - cron: "0 */6 * * *"
 
 permissions:
   contents: write
@@ -74,7 +73,7 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
           SHARD="${{ github.event.inputs.shard || 'allmedical-cdn3' }}"
-          LIMIT="${{ github.event.inputs.limit || '20' }}"
+          LIMIT="${{ github.event.inputs.limit || '10000' }}"
           CONC="${{ github.event.inputs.concurrency || '4' }}"
           node scripts/cloud-enrich-real-photos.mjs \
             --shard-name "$SHARD" \
