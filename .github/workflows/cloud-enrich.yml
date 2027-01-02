@@ -125,10 +125,13 @@ jobs:
 
             cd "$GITHUB_WORKSPACE/app"
             LOG_FILE="$GITHUB_WORKSPACE/enrich-iter-${ITER}.log"
+            STAGED_DB_FILE="/tmp/staged-real-updates.json"
+            rm -f "$STAGED_DB_FILE"
             node scripts/cloud-enrich-real-photos.mjs \
               --shard-name "$SHARD" \
               --shard-url "https://${SHARD}.pages.dev" \
               --shard-dir "$GITHUB_WORKSPACE/cdn-work" \
+              --defer-db-file "$STAGED_DB_FILE" \
               --limit "$REMAINING_ITEMS" \
               --concurrency "$CONC" \
               --max-minutes "$MIN_LEFT" \
@@ -140,10 +143,20 @@ jobs:
               npx --yes wrangler@3 pages deploy . --project-name="$SHARD" --branch=main
               git add -A
               git commit -m "chore(cdn): add real photos to $SHARD"
-              git push origin "$SHARD_BRANCH" || (git pull --rebase origin "$SHARD_BRANCH" && git push origin "$SHARD_BRANCH")
+              if git ls-remote --exit-code --heads origin "$SHARD_BRANCH" >/dev/null 2>&1; then
+                git fetch --depth=1 origin "$SHARD_BRANCH"
+                git merge -X ours FETCH_HEAD --no-edit
+              fi
+              git push origin "$SHARD_BRANCH"
             else
               echo "No new real photos added to $SHARD — skipping Pages deploy."
             fi
+
+            # Commit staged REAL_VERIFIED DB rows strictly AFTER Pages deploy & git push succeed
+            cd "$GITHUB_WORKSPACE/app"
+            node scripts/commit-staged-db.mjs \
+              --file "$STAGED_DB_FILE" \
+              --shard-dir "$GITHUB_WORKSPACE/cdn-work"
 
             SUMMARY_LINE=$(grep '^SUMMARY_JSON=' "$LOG_FILE" | tail -n 1 | sed 's/^SUMMARY_JSON=//' || true)
             if [ -z "$SUMMARY_LINE" ]; then

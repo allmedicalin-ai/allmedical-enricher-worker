@@ -32,6 +32,7 @@ const maxMinutes = Math.max(1, Number(getArg('--max-minutes', '300')));
 const maxShardFiles = Math.max(100, Number(getArg('--max-shard-files', '18500')));
 const maxConsecutiveBlocks = Math.max(5, Number(getArg('--max-blocks', '25')));
 const queryFilter = getArg('--query', null);
+const deferDbFile = getArg('--defer-db-file', null);
 
 fs.mkdirSync(medsDir, { recursive: true });
 const headersPath = path.join(shardDir, '_headers');
@@ -272,16 +273,26 @@ async function main() {
     return;
   }
 
+  const stagedUpdates = [];
+  const seenIds = new Set();
+  const flushStaged = () => {
+    if (!deferDbFile) return;
+    fs.mkdirSync(path.dirname(path.resolve(deferDbFile)), { recursive: true });
+    fs.writeFileSync(deferDbFile, JSON.stringify(stagedUpdates, null, 2), 'utf8');
+  };
+
   let consecutiveBlocks = 0;
   let cursor = 0;
 
   while (summary.checked < limit && Date.now() < deadline && shardFiles < maxShardFiles) {
     const fetchCount = Math.min(50, limit - summary.checked);
+    const excludeIds = Array.from(seenIds);
     const rows = queryFilter
       ? await sql`
           SELECT id, name, normalized_name, priority_rank
           FROM master_catalog
           WHERE image_source = 'EDGE_STUDIO' AND name ILIKE ${`%${queryFilter}%`}
+            AND (${excludeIds.length} = 0 OR NOT (id = ANY(${excludeIds}::text[])))
           ORDER BY priority_rank DESC, id ASC
           LIMIT ${fetchCount}
         `
@@ -289,6 +300,7 @@ async function main() {
           SELECT id, name, normalized_name, priority_rank
           FROM master_catalog
           WHERE image_source = 'EDGE_STUDIO'
+            AND (${excludeIds.length} = 0 OR NOT (id = ANY(${excludeIds}::text[])))
           ORDER BY priority_rank DESC, id ASC
           LIMIT ${fetchCount}
         `;
@@ -301,6 +313,7 @@ async function main() {
     const workers = Array.from({ length: Math.min(concurrency, rows.length) }, async () => {
       while (idx < rows.length && Date.now() < deadline && shardFiles < maxShardFiles) {
         const row = rows[idx++];
+        seenIds.add(String(row.id));
         const filename = `${slugify(row.name)}.webp`;
         const outPath = path.join(medsDir, filename);
 
@@ -310,23 +323,32 @@ async function main() {
           if (bytes > 0) {
             const publicUrl = `${shardUrl}/meds/${filename}`;
             const shardKey = shardName.replace(/^allmedical-/, '');
-            await sql`
-              UPDATE master_catalog
-              SET image_url = ${publicUrl},
-                  image_status = 'REAL_VERIFIED',
-                  image_source = 'REAL_VERIFIED',
-                  cdn_shard = ${shardKey},
-                  image_checked_at = NOW(),
-                  updated_at = NOW()
-              WHERE id = ${row.id}
-            `;
+            if (deferDbFile) {
+              stagedUpdates.push({
+                id: String(row.id),
+                filename,
+                image_url: publicUrl,
+                cdn_shard: shardKey,
+              });
+            } else {
+              await sql`
+                UPDATE master_catalog
+                SET image_url = ${publicUrl},
+                    image_status = 'REAL_VERIFIED',
+                    image_source = 'REAL_VERIFIED',
+                    cdn_shard = ${shardKey},
+                    image_checked_at = NOW(),
+                    updated_at = NOW()
+                WHERE id = ${row.id}
+              `;
+            }
             consecutiveBlocks = 0;
             summary.real_found++;
             shardFiles = countShardFiles();
             if (summary.upgraded_samples.length < 10) {
               summary.upgraded_samples.push({ name: row.name, url: publicUrl, bytes, source: hit.source });
             }
-            console.log(`REAL   ${row.name} -> ${bytes} B (${hit.source})`);
+            console.log(`${deferDbFile ? 'STAGE ' : 'REAL  '} ${row.name} -> ${bytes} B (${hit.source})`);
             summary.checked++;
             continue;
           }
@@ -358,12 +380,15 @@ async function main() {
     });
 
     await Promise.all(workers);
+    flushStaged();
     cursor += rows.length;
     if (consecutiveBlocks >= maxConsecutiveBlocks) break;
     if (queryFilter) break;
     await sleep(300);
   }
 
+  flushStaged();
+  summary.staged_for_db = deferDbFile ? stagedUpdates.length : 0;
   summary.shard_total_files = countShardFiles();
   summary.shard_full = summary.shard_total_files >= maxShardFiles;
   if (Date.now() >= deadline) summary.stopped_reason = 'max_minutes_reached';
